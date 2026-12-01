@@ -1,15 +1,73 @@
 /**
  * =============================================================================
- * SIM800 → SIM7028 Translator Bridge  v26.29  (1NCE / iot.1nce.net)
+ * SIM800 → SIM7028 Translator Bridge  v26.34  (1NCE / iot.1nce.net)
  *
- * Hardware: M5Stack ATOM DTU NB-IoT2 + AtomS3 Lite
+ * Hardware: M5Stack ATOM DTU NB-IoT2 (v1.0 oder v1.1) + AtomS3 Lite
  *
  * UART-Belegung:
  *   USB-CDC  (Serial)   = Debug   115200
  *   UART1    (Serial1)  = SIM7028  RX:G6  TX:G5   115200
  *   UART2    (Serial2)  = Ext. µC  RX:G39 TX:G38    9600
+ *   G1 (Ausgang)        = Stoerungs-/Neustart-Signal (HIGH = Stoerung)
+ *   DTU v1.0: G7 = Power-Key SIM7028
+ *   DTU v1.1: SIM-Strom/Reset ueber IO-Expander M5IOE1 (I2C 0x6F, G38/G39)
  *
  * Version History:
+ *   v26.34 (2026-11-30) – Neustart des SIM-Moduls mit ATOM DTU NB-IoT2 v1.1
+ *     FIX 56 – Bei v1.1 ist G7 kein Power-Key mehr (RS485-TX): Power-Key-
+ *       Pulse und Abschalten liefen ins Leere, das Modem wurde nie wirklich
+ *       neu gestartet. Strom (IO9) und Reset (IO11) des SIM7028 haengen am
+ *       IO-Expander M5IOE1 (I2C 0x6F, SDA=G38, SCL=G39 = UART zum µC; die
+ *       UART wird fuer jeden Expander-Zugriff kurz abgemeldet).
+ *       - Bei v1.1 ist das SIM-Modul nach dem Einschalten AUS (IO9 Eingang,
+ *         auf der Platine LOW) -> Start: IO9/IO11 als Ausgang HIGH (ohne
+ *         Glitch) = Modem EIN.
+ *       - µC an Port A treibt SCL: I2C nur in Sendepausen moeglich -> jeder
+ *         Zugriff wird wiederholt (Start 30s, Betrieb 20s) und geprueft.
+ *       - Board-Version fest per DTU_V11 (1 = v1.1, 0 = v1.0 mit G7), da
+ *         mit µC an Port A keine sichere automatische Erkennung moeglich.
+ *       - Modem abschalten (Komplett-Neustart, Stufe 3): CPOWD, dann immer
+ *         stromlos ueber IO9; bleibt im 60s-Deep-Sleep stromlos.
+ *       - Modem stumm beim Start: Reset-Puls IO11, dann Strom aus/ein 3s.
+ *       - Modem-Selbstneustart wird auch an "*ATREADY" erkannt.
+ *     FIX 57 – Modem-Selbstneustart auch erkennen, wenn die Startmeldung
+ *       mitten in der Antwort auf einen AT-Befehl steht (wurde dort bisher
+ *       verschluckt -> Modem wurde nicht neu eingerichtet).
+ *     FIX 58 – Haengende HTTP-Sitzung: Nach einem ATOM-Reset mitten im
+ *       HTTP-Vorgang lief das Modem mit offener Sitzung weiter -> jedes
+ *       AT+HTTPINIT lieferte ERROR, kein Versand mehr moeglich. Jetzt:
+ *       HTTPTERM beim Start und bei abgelehntem HTTPINIT + neuer Versuch.
+ *     FIX 59 – Kompletter Neustart von ATOM + SIM-Modul gemeinsam alle 2h
+ *       (vorher 24h): Modem abschalten (CPOWD, Expander IO9 stromlos,
+ *       notfalls AT+CFUN=1,1), 60s Deep Sleep, Kaltstart. Wartet auf eine
+ *       Pause des µC (mind. 2 Min still, kein HTTP), max. 30 Min.
+ *       - STATUS zeigt DTU-Hardware und SIM-Strom.
+ *
+ *   v26.33 (2026-11-27) – Stoerungssignal an G1
+ *     FIX 55 – Pin G1 geht auf HIGH bei jedem Neustart des SIM-Moduls und
+ *       bei jeder fehlerhaften Kommunikation mit SIM-Modul oder ext. µC:
+ *       SIM-Modul:
+ *         - AT-Befehl ohne Antwort (TIMEOUT), Modem antwortet nicht auf AT
+ *         - Power-Key-Puls beim Start (Modem stumm)
+ *         - Modem hat sich selbst neu gestartet (RDY / +CPIN: READY)
+ *         - jede Wiederherstellungsstufe 1-4
+ *         - Modem abschalten / Komplett-Neustart (geplant oder Stoerung):
+ *           HIGH waehrend das Modem abgeschaltet wird (mind. 5s), vor dem
+ *           Deep Sleep wieder LOW.
+ *       ext. µC:
+ *         - 15 Min kein Befehl, 3 ungueltige Zeilen in Folge, Zeile > 1000 Z.
+ *       Standard ist G1 = LOW: sofort am Anfang von setup(), waehrend des
+ *       Deep Sleeps per GPIO-Hold, und waehrend des gesamten ATOM-Starts
+ *       (auch nach Watchdog/Panic). Ausnahme: kommt keine Kommunikation zum
+ *       SIM-Modul zustande (keine Antwort auch nach 2x Power-Key), geht G1
+ *       sofort auf HIGH - die externe Schaltung startet dann alles per
+ *       Strom aus/ein neu. Im Betrieb setzt bereits das erste unbeantwortete
+ *       AT-Kommando G1 HIGH.
+ *       G1 geht wieder auf LOW, wenn die Kommunikation wieder ok ist
+ *       (Modem beantwortet einen AT-Befehl korrekt bzw. µC sendet wieder
+ *       einen gueltigen AT-Befehl) - fruehestens nach ALERT_MIN_HIGH_MS.
+ *       Jeder Wechsel wird ins Flash-Log geschrieben; STATUS zeigt G1.
+ *
  *   v26.32 (2026-11-18) – Netzwechsel robust, Diagnose-Log mit Uhrzeit
  *     FIX 51 – Netzzeit: SIM7028 liefert +CCLK mit 4-stelligem Jahr
  *       ("2026/11/18,...") - wurde bisher verworfen. Jetzt hat jeder
@@ -165,18 +223,37 @@
 #include <LittleFS.h>     // FIX 48: Fehler-Log im Flash
 #include <Preferences.h>  // FIX 48: Boot-Zaehler im NVS
 #include <time.h>
+#include <Wire.h>         // FIX 56: IO-Expander M5IOE1 (ATOM DTU NB-IoT2 v1.1)
 
-#define FW_VERSION  "v26.32"
-#define FW_DATE     "2026-11-18"
+#define FW_VERSION  "v26.34"
+#define FW_DATE     "2026-11-30"
 
 // ── Pins ──────────────────────────────────────────────────────────────────────
 #define SIM_TX_PIN    5
 #define SIM_RX_PIN    6
-#define SIM_PWR_PIN   7
+#define SIM_PWR_PIN   7    // nur DTU v1.0 (Power-Key); bei v1.1 = RS485-TX, wird nicht benutzt
 #define EXT_TX_PIN   38
 #define EXT_RX_PIN   39
 #define LED_PIN      35
 #define NUM_LEDS      1
+#define ALERT_PIN     1    // FIX 55: G1 = Stoerungs-/Neustart-Signal (HIGH = Stoerung)
+
+// ── FIX 56: ATOM DTU NB-IoT2 v1.1 – SIM-Strom + Reset ueber IO-Expander M5IOE1 ──
+// I2C SDA=G38 / SCL=G39 – dieselben Leitungen wie die UART zum ext. µC.
+// Der Bus wird deshalb nur kurz fuer Expander-Zugriffe umgeschaltet.
+#define IOE_ADDR        0x6F
+#define IOE_SDA_PIN     EXT_TX_PIN
+#define IOE_SCL_PIN     EXT_RX_PIN
+#define IOE_REG_REV     0x02
+#define IOE_REG_MODE_H  0x04   // IO9..IO14: 1 = Ausgang
+#define IOE_REG_OUT_H   0x06
+#define IOE_REG_PU_H    0x0A
+#define IOE_REG_PD_H    0x0C
+#define IOE_REG_DRV_H   0x14   // 0 = Push-Pull
+#define IOE_BIT_SIM_PWR 0x01   // IO9  = SIM_PWR_EN (HIGH = Modem versorgt)
+#define IOE_BIT_SIM_RST 0x04   // IO11 = SIM_RST    (LOW  = Reset)
+#define SIM_PWR_OFF_MS  3000U  // Modem stromlos (Neustart nur Modem)
+#define SIM_RST_PULSE_MS 200U
 
 Adafruit_NeoPixel led(NUM_LEDS, LED_PIN, NEO_GRB + NEO_KHZ800);
 
@@ -213,11 +290,18 @@ Adafruit_NeoPixel led(NUM_LEDS, LED_PIN, NEO_GRB + NEO_KHZ800);
 #define HEAP_MIN_BLOCK           16000UL                    // groesster freier Block
 #define HEAP_CHECK_INTERVAL_MS   60000UL
 
+// ── FIX 55: Stoerungssignal an G1 ─────────────────────────────────────────────
+#define ALERT_MIN_HIGH_MS        5000UL                     // G1 mind. 5s HIGH (ab letzter Stoerung)
+#define EXT_UC_SILENT_ALERT_MS   EXT_UC_SILENT_WARN_MS      // µC so lange still -> G1 HIGH
+#define EXT_UC_BAD_LINES_MAX     3U                         // ungueltige µC-Zeilen in Folge -> G1 HIGH
+#define ALERT_SRC_SIM            0x01                       // Ursache: SIM-Modul
+#define ALERT_SRC_EXT            0x02                       // Ursache: ext. µC
+
 // ── FIX 47/49/50: Zyklischer Neustart ATOM + SIM7028 (Sicherheitsnetz) ────────
-#define CYCLE_RESTART_MS        (24UL * 3600UL * 1000UL) // alle 24h Betriebszeit
+#define CYCLE_RESTART_MS        (2UL * 3600UL * 1000UL)  // FIX 59: alle 2h Betriebszeit (vorher 24h)
 #define CYCLE_RESTART_OFF_S     60ULL                    // 1 Min Pause (aus)
 #define CYCLE_RESTART_IDLE_MS   120000UL                 // µC mind. 2 Min still
-#define CYCLE_RESTART_MAX_DELAY_MS (2UL * 3600UL * 1000UL) // max. 2h verschieben
+#define CYCLE_RESTART_MAX_DELAY_MS (30UL * 60UL * 1000UL) // FIX 59: max. 30 Min verschieben
 #define MODEM_PWRKEY_OFF_MS     2500U                    // FIX 49: langer Puls = Modem aus
 
 // Art des Neustarts (ueberlebt Deep Sleep, fuer die Boot-Meldung)
@@ -326,6 +410,12 @@ static uint32_t extRxBytesAtLastCmd = 0;
 static char     lastExtCmdText[48] = "-";
 static bool     extSilentWarned = false;
 RTC_DATA_ATTR static uint8_t failedRestartsInRow = 0;
+// FIX 55: Stoerungssignal G1
+static uint8_t  alertSources = 0;         // aktive Ursachen (ALERT_SRC_*)
+static bool     alertPinHigh = false;
+static uint32_t alertHighSinceMs = 0;     // letzte Stoerung (Mindestdauer HIGH)
+static uint8_t  extBadLines = 0;          // ungueltige µC-Zeilen in Folge
+static bool     alertBootPhase = true;    // waehrend setup(): G1 bleibt LOW
 static void runRecoveryStage(uint8_t level, const char *reason);   // Vorwaertsdeklaration
 static void printRecoveryStatus();                                 // Vorwaertsdeklaration
 
@@ -464,6 +554,62 @@ static void logClear() {
     logEvent("INFO", "Log geloescht (USB LOGCLR)");
 }
 
+// ══════════════════════════════════════════════════════════════════════════════
+// FIX 55: Stoerungssignal an G1
+//   alertRaise(): G1 sofort HIGH (Ursache merken)
+//   alertClear(): Ursache erledigt; G1 geht in alertUpdate() auf LOW, sobald
+//                 keine Ursache mehr aktiv ist und ALERT_MIN_HIGH_MS um sind.
+//   Waehrend synchroner Ablaeufe (Neustart, Wiederherstellung) laeuft loop()
+//   nicht -> G1 bleibt ueber den gesamten Ablauf HIGH.
+// ══════════════════════════════════════════════════════════════════════════════
+static void alertWrite(bool high) {
+    digitalWrite(ALERT_PIN, high ? HIGH : LOW);
+    alertPinHigh = high;
+}
+
+// Ganz am Anfang von setup(): G1 = LOW (Standard), erst dann den Sleep-Hold
+// loesen -> kein Glitch nach dem Deep Sleep.
+static void alertInit() {
+    pinMode(ALERT_PIN, OUTPUT);
+    alertWrite(false);
+    gpio_hold_dis((gpio_num_t)ALERT_PIN);
+    alertSources = 0;
+}
+
+static void alertRaise(uint8_t src, const char *reason, bool force = false) {
+    // ATOM-Start (setup) laeuft: G1 bleibt LOW. Erwartete Timeouts beim
+    // Hochfahren des Modems loesen nichts aus. Ausnahme (force): keine
+    // Kommunikation zum SIM-Modul moeglich -> G1 sofort HIGH.
+    if (alertBootPhase && !force) return;
+    alertSources |= src;
+    alertHighSinceMs = millis();
+    if (!alertPinHigh) {
+        alertWrite(true);
+        logEvent("WARN", "G1 HIGH: %s", reason);
+    }
+}
+
+static void alertClear(uint8_t src) {
+    alertSources &= (uint8_t)~src;
+}
+
+// FIX 55: Zeitstempel, bei dem 0 "nicht gesetzt" bedeutet. Vorher millis()|1:
+// bei geradem millis() lag der Wert 1 ms in der Zukunft -> "millis() - x"
+// lief ueber und loeste sofort "30 Min kein Netz" (Stufe 2) aus.
+static inline uint32_t nowNonZeroMs() {
+    uint32_t m = millis();
+    return m ? m : 1;
+}
+
+static void alertUpdate() {
+    if (alertPinHigh && alertSources == 0 &&
+        millis() - alertHighSinceMs >= ALERT_MIN_HIGH_MS) {
+        alertWrite(false);
+        logEvent("INFO", "G1 LOW: Kommunikation wieder ok (%lus HIGH seit letzter Stoerung)",
+                 (unsigned long)((millis() - alertHighSinceMs)/1000UL));
+    }
+}
+
 // AT-Fehler loggen – erwartete/harmlose Befehle auslassen
 static bool atLogSuppressed(const char *cmd) {
     return strcmp(cmd, "AT") == 0 ||                 // Boot-/Health-Ping (eigener Eintrag)
@@ -472,7 +618,8 @@ static bool atLogSuppressed(const char *cmd) {
                                                      //   (eigener WARN, wenn SIM nie bereit)
            strncmp(cmd, "AT+CSCLK", 8) == 0 ||
            strncmp(cmd, "AT+CPSMS", 8) == 0 ||
-           strncmp(cmd, "AT+CEDRXS", 9) == 0;
+           strncmp(cmd, "AT+CEDRXS", 9) == 0 ||
+           strcmp(cmd, "AT+HTTPTERM") == 0;           // FIX 58: ERROR = keine Sitzung offen
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
@@ -613,6 +760,19 @@ static void extSendFailURC(int httpStatus) {
 // ══════════════════════════════════════════════════════════════════════════════
 // AT-Kern
 // ══════════════════════════════════════════════════════════════════════════════
+// FIX 57: Modem-Selbstneustart auch erkennen, wenn die Startmeldung
+// ("*ATREADY" / "RDY") mitten in der Antwort auf einen AT-Befehl steht -
+// bisher wurde sie dort verschluckt und das Modem nicht neu eingerichtet.
+static void checkInlineModemReboot(const char *cmd) {
+    if (!strstr(rxBuf, "*ATREADY") && !strstr(rxBuf, "\nRDY")) return;
+    if (millis() - modemActionMs <= MODEM_REBOOT_GUARD_MS) return;   // eigene Aktion
+    if (!modemRebootDetected) {
+        modemRebootDetected = true;
+        ts(); Serial.print("[MODEM] Selbstneustart erkannt (Startmeldung in Antwort auf ");
+        Serial.print(cmd); Serial.println(")");
+    }
+}
+
 static bool sendAT(const char *cmd, const char *expected,
                    uint32_t timeout_ms, uint32_t drain_ms = 50)
 {
@@ -634,6 +794,7 @@ static bool sendAT(const char *cmd, const char *expected,
                 ts(); Serial.print("[ERROR] "); Serial.print(cmd);
                 Serial.print("  RESP: "); printEscaped(rxBuf,120); Serial.println();
                 if (!atLogSuppressed(cmd)) logEvent("ERR", "AT-ERROR %s -> %s", cmd, logSnippet(rxBuf));
+                checkInlineModemReboot(cmd);   // FIX 57
                 return false;
             }
         } else {
@@ -646,7 +807,9 @@ static bool sendAT(const char *cmd, const char *expected,
                 wdtYield();
             }
             lastModemAliveMs = millis();       // FIX 46
+            alertClear(ALERT_SRC_SIM);         // FIX 55: Modem antwortet korrekt
             ts(); Serial.print("[←SIM] "); printEscaped(rxBuf, 160); Serial.println();
+            checkInlineModemReboot(cmd);   // FIX 57
             return true;
         }
         wdtYield();
@@ -654,6 +817,12 @@ static bool sendAT(const char *cmd, const char *expected,
     ts(); Serial.print("[TIMEOUT] "); Serial.print(cmd);
     Serial.print("  PARTIAL: "); printEscaped(rxBuf,120); Serial.println();
     if (!atLogSuppressed(cmd)) logEvent("ERR", "AT-TIMEOUT %s (%lums)", cmd, (unsigned long)timeout_ms);
+    {   // FIX 55: keine (vollstaendige) Antwort vom Modem
+        char why[64];
+        snprintf(why, sizeof(why), "SIM-Modul: keine Antwort auf %.40s", cmd);
+        alertRaise(ALERT_SRC_SIM, why);
+    }
+    checkInlineModemReboot(cmd);   // FIX 57
     return false;
 }
 
@@ -791,15 +960,161 @@ static void disableModemSleep() {
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
+// FIX 56: ATOM DTU NB-IoT2 v1.1 – SIM-Strom (IO9) + Reset (IO11) ueber M5IOE1
+//   Bei v1.1 ist G7 kein Power-Key mehr (RS485-TX). Strom und Reset des
+//   SIM7028 haengen am IO-Expander (I2C 0x6F an G38/G39). Diese Leitungen
+//   sind zugleich die UART zum ext. µC (Port A) -> fuer jeden Expander-
+//   Zugriff wird die UART kurz abgemeldet und danach wieder angemeldet.
+//   Der TX-Ausgang des µC treibt dabei die SCL-Leitung: I2C klappt nur in
+//   Sendepausen des µC -> jeder Zugriff wird bis zu IOE_TRY_*_MS lang
+//   wiederholt und per Zuruecklesen geprueft.
+//   WICHTIG: Bei v1.1 ist das SIM-Modul nach dem Einschalten AUS (IO9 =
+//   Eingang, auf der Platine nach LOW gezogen) -> muss aktiv eingeschaltet
+//   werden. Mit µC an Port A ist v1.0/v1.1 nicht sicher per I2C zu
+//   unterscheiden -> Board-Version fest per DTU_V11.
+// ══════════════════════════════════════════════════════════════════════════════
+#define DTU_V11          1         // 1 = ATOM DTU NB-IoT2 v1.1 (Expander), 0 = v1.0 (Power-Key G7)
+#define IOE_TRY_BOOT_MS  30000UL   // Einrichten beim Start: max. Wiederholdauer
+#define IOE_TRY_RUN_MS   20000UL   // Strom/Reset im Betrieb: max. Wiederholdauer
+static void waitMs(uint32_t ms);          // Vorwaertsdeklaration
+static const bool ioePresent = (DTU_V11 != 0);
+static bool simPowerOn      = false;      // Stand IO9 (SIM_PWR_EN); v1.1: nach dem Einschalten AUS
+static bool extSerialActive = false;      // UART zum µC angemeldet
+static uint32_t ioeFailCount = 0;         // fehlgeschlagene I2C-Versuche (Diagnose)
+
+static void ioeBusBegin() {
+    if (extSerialActive) { extSerial.flush(); extSerial.end(); }
+    Wire.begin(IOE_SDA_PIN, IOE_SCL_PIN, 100000);
+    Wire.setTimeOut(50);
+}
+static void ioeBusEnd() {
+    Wire.end();
+    // I2C-Pads (Open-Drain) wieder als normale UART-Pins einrichten
+    pinMode(EXT_TX_PIN, OUTPUT); digitalWrite(EXT_TX_PIN, HIGH);
+    pinMode(EXT_RX_PIN, INPUT);
+    if (extSerialActive) extSerial.begin(EXT_BAUD, SERIAL_8N1, EXT_RX_PIN, EXT_TX_PIN);
+}
+static int ioeRead(uint8_t reg) {
+    Wire.beginTransmission(IOE_ADDR);
+    Wire.write(reg);
+    if (Wire.endTransmission(false) != 0) return -1;
+    if (Wire.requestFrom((int)IOE_ADDR, 1) != 1) return -1;
+    return Wire.read();
+}
+// Bits setzen/loeschen (Read-Modify-Write) mit Kontroll-Lesen.
+// Wiederholt bis zum Zeitpunkt deadline (millis), da der µC den Bus stoeren kann.
+// Wert gilt erst als gelesen, wenn er 2x gleich zurueckkommt.
+static bool ioeSetBits(uint8_t reg, uint8_t mask, bool on, uint32_t deadline) {
+    do {
+        int v = ioeRead(reg);
+        if (v >= 0 && ioeRead(reg) == v) {
+            uint8_t nv = on ? (uint8_t)(v | mask) : (uint8_t)(v & ~mask);
+            if (nv == (uint8_t)v) return true;               // schon richtig
+            Wire.beginTransmission(IOE_ADDR);
+            Wire.write(reg); Wire.write(nv);
+            if (Wire.endTransmission() == 0 && ioeRead(reg) == nv) return true;
+        }
+        ioeFailCount++;
+        uint32_t t = millis();
+        while (millis() - t < 40) wdtYield();
+    } while ((int32_t)(deadline - millis()) > 0);
+    return false;
+}
+
+// IO9/IO11 als Push-Pull-Ausgang HIGH einrichten (Modem an, nicht im Reset).
+// Reihenfolge: erst Ausgangswert HIGH, dann Richtung -> kein LOW-Glitch.
+static bool ioeConfigure(uint32_t tryMs) {
+    const uint8_t  m  = IOE_BIT_SIM_PWR | IOE_BIT_SIM_RST;
+    const uint32_t dl = millis() + tryMs;
+    const uint32_t f0 = ioeFailCount;
+    ioeBusBegin();
+    bool ok = ioeSetBits(IOE_REG_OUT_H,  m, true,  dl) &&
+              ioeSetBits(IOE_REG_PU_H,   m, false, dl) &&
+              ioeSetBits(IOE_REG_PD_H,   m, false, dl) &&
+              ioeSetBits(IOE_REG_DRV_H,  m, false, dl) &&
+              ioeSetBits(IOE_REG_MODE_H, m, true,  dl);
+    ioeBusEnd();
+    if (ok) simPowerOn = true;
+    ts(); Serial.printf("[IOE] SIM-Strom/Reset einrichten: %s (%lu Fehlversuche)\n",
+                        ok ? "ok, Modem EIN" : "FEHLGESCHLAGEN",
+                        (unsigned long)(ioeFailCount - f0));
+    return ok;
+}
+
+// Beim Start (vor extSerial.begin): v1.1 -> Expander einrichten = Modem EIN.
+// Rueckgabe: false = Einrichten fehlgeschlagen (Modem bleibt aus)
+static bool ioeInit() {
+    if (!ioePresent) {
+        ts(); Serial.println("[IOE] DTU v1.0 (DTU_V11=0) -> Power-Key an G7");
+        return true;
+    }
+    ts(); Serial.println("[IOE] DTU v1.1: SIM-Modul ueber IO-Expander M5IOE1 einschalten...");
+    return ioeConfigure(IOE_TRY_BOOT_MS);
+}
+static bool simPowerSet(bool on) {
+    const uint32_t f0 = ioeFailCount;
+    ioeBusBegin();
+    bool ok = ioeSetBits(IOE_REG_OUT_H, IOE_BIT_SIM_PWR, on, millis() + IOE_TRY_RUN_MS);
+    ioeBusEnd();
+    if (ok) simPowerOn = on;
+    ts(); Serial.printf("[IOE] SIM-Modul Strom %s%s (%lu Fehlversuche)\n", on ? "EIN" : "AUS",
+                        ok ? "" : " - I2C-FEHLER", (unsigned long)(ioeFailCount - f0));
+    return ok;
+}
+static bool simResetPulse() {
+    ioeBusBegin();
+    bool ok = ioeSetBits(IOE_REG_OUT_H, IOE_BIT_SIM_RST, false, millis() + IOE_TRY_RUN_MS);
+    if (ok) {
+        delay(SIM_RST_PULSE_MS);
+        // Reset unbedingt wieder loesen (sonst bleibt das Modem im Reset)
+        ok = ioeSetBits(IOE_REG_OUT_H, IOE_BIT_SIM_RST, true, millis() + IOE_TRY_RUN_MS);
+    }
+    ioeBusEnd();
+    ts(); Serial.printf("[IOE] SIM-Reset-Puls %ums%s\n", SIM_RST_PULSE_MS, ok ? "" : " - I2C-FEHLER");
+    return ok;
+}
+static bool waitModemAt(int tries) {
+    for (int i = 0; i < tries; i++) {
+        if (sendAT("AT","OK",T_AT)) return true;
+        waitMs(300);
+    }
+    return false;
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
 // Modem initialisieren
 // ══════════════════════════════════════════════════════════════════════════════
-static void ensureModemOn() {
+static bool ensureModemOn() {
+    // FIX 56: v1.1 – Modem ist nach modemPowerOff() bzw. misslungenem
+    // Einschalten beim Start noch aus -> komplett neu einrichten (= EIN)
+    if (ioePresent && !simPowerOn) ioeConfigure(IOE_TRY_RUN_MS);
     for (int i = 0; i < 10; i++) {
         if (sendAT("AT","OK",T_AT)) { ts(); Serial.println("[OK] Modem aktiv"); goto modem_ok; }
         delay(500);
     }
+    if (ioePresent) {   // FIX 56: DTU v1.1 – Reset, notfalls Strom aus/ein ueber Expander
+        logEvent("WARN", "Modem antwortet nicht auf AT - SIM-Reset ueber Expander");
+        alertRaise(ALERT_SRC_SIM, "SIM-Modul stumm - Reset ueber Expander (Neustart)");
+        // Pins neu einrichten (falls der Expander zwischendurch zurueckgesetzt
+        // wurde und IO9 wieder Eingang = Modem aus ist)
+        if (!ioeConfigure(IOE_TRY_RUN_MS))
+            logEvent("ERR", "IO-Expander nicht erreichbar (µC an Port A sendet?)");
+        if (waitModemAt(10)) { ts(); Serial.println("[OK] Modem nach Einschalten"); goto modem_ok; }
+        simResetPulse();
+        if (waitModemAt(30)) { ts(); Serial.println("[OK] Modem nach SIM-Reset"); goto modem_ok; }
+        logEvent("WARN", "Modem nach Reset stumm - Strom aus/ein ueber Expander");
+        simPowerSet(false);
+        waitMs(SIM_PWR_OFF_MS);
+        simPowerSet(true);
+        if (waitModemAt(30)) { ts(); Serial.println("[OK] Modem nach Strom aus/ein"); goto modem_ok; }
+        ts(); Serial.println("[ERROR] Modem antwortet nicht!");
+        logEvent("ERR", "Modem tot: keine Antwort auch nach Reset + Strom aus/ein");
+        alertRaise(ALERT_SRC_SIM, "keine Kommunikation zum SIM-Modul (auch nach Reset + Strom aus/ein)", true);
+        return false;
+    }
     ts(); Serial.println("[INFO] Power-Key Puls");
     logEvent("WARN", "Modem antwortet nicht auf AT - Power-Key-Puls");
+    alertRaise(ALERT_SRC_SIM, "SIM-Modul stumm - Power-Key-Puls (Neustart)");   // FIX 55
     pinMode(SIM_PWR_PIN, OUTPUT);
     digitalWrite(SIM_PWR_PIN, HIGH); delay(200); digitalWrite(SIM_PWR_PIN, LOW);
     for (int i = 0; i < 30; i++) {
@@ -815,10 +1130,17 @@ static void ensureModemOn() {
     }
     ts(); Serial.println("[ERROR] Modem antwortet nicht!");
     logEvent("ERR", "Modem tot: keine Antwort auch nach 2x Power-Key");
-    return;
+    // FIX 55: keine Kommunikation zum SIM-Modul -> G1 SOFORT HIGH (auch beim
+    // ATOM-Start) -> externe Schaltung startet alles per Strom aus/ein neu
+    alertRaise(ALERT_SRC_SIM, "keine Kommunikation zum SIM-Modul (auch nach 2x Power-Key)", true);
+    return false;
 
 modem_ok:
     sendAT("ATE0","OK",T_SHORT);
+    // FIX 58: evtl. noch offene HTTP-Sitzung vom letzten ATOM-Lauf beenden
+    // (Modem kann einen ATOM-Reset ueberleben). ERROR = keine offen, ok.
+    sendAT("AT+HTTPTERM","OK",T_SHORT);
+    httpInitDone = false;
     disableModemSleep();   // FIX 45
 
     cfunFull = sendAT("AT+CFUN?","OK",T_SHORT) && strstr(rxBuf,"+CFUN: 1");
@@ -836,6 +1158,7 @@ modem_ok:
     waitSimReady(20000);
     clearFplmn();
     bootDiag();
+    return true;
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
@@ -1173,9 +1496,18 @@ static int sim7028HttpGet(const char *fullUrl) {
     }
 
     if (!sendAT("AT+HTTPINIT","OK",T_HTTP)) {
-        Serial.println("[HTTP] HTTPINIT fehlgeschlagen");
-        logEvent("ERR", "HTTPINIT fehlgeschlagen");
-        return 0;
+        // FIX 58: SIM7028 lehnt HTTPINIT ab, solange noch eine HTTP-Sitzung
+        // offen ist (z.B. ATOM-Reset mitten im HTTP-Vorgang, Modem lief
+        // weiter) -> alte Sitzung beenden und einmal neu versuchen.
+        ts(); Serial.println("[HTTP] HTTPINIT abgelehnt - alte Sitzung beenden (HTTPTERM), neuer Versuch");
+        sendAT("AT+HTTPTERM","OK",T_SHORT);
+        waitMs(500);
+        if (!sendAT("AT+HTTPINIT","OK",T_HTTP)) {
+            Serial.println("[HTTP] HTTPINIT fehlgeschlagen");
+            logEvent("ERR", "HTTPINIT fehlgeschlagen (auch nach HTTPTERM)");
+            return 0;
+        }
+        logEvent("WARN", "HTTPINIT erst nach HTTPTERM ok (alte HTTP-Sitzung war offen)");
     }
     httpInitDone=true;
 
@@ -1463,8 +1795,15 @@ static void handleExtCommand(const String &rawCmd) {
     if (!isAtCommand(cmd)) {
         ts(); Serial.print("[IGN] ");
         for (int i=0;i<min((int)cmd.length(),40);i++) { char c=cmd[i]; Serial.print((c>=32&&c<127)?c:'?'); }
-        Serial.println(); return;
+        Serial.println();
+        // FIX 55: mehrere ungueltige Zeilen in Folge = gestoerte µC-Kommunikation
+        if (extBadLines < 255) extBadLines++;
+        if (extBadLines >= EXT_UC_BAD_LINES_MAX)
+            alertRaise(ALERT_SRC_EXT, "µC: ungueltige Zeilen in Folge (kein AT-Befehl)");
+        return;
     }
+    extBadLines = 0;               // FIX 55: gueltiger Befehl -> µC-Kommunikation ok
+    alertClear(ALERT_SRC_EXT);
 
     ts(); Serial.print("  ╚══ RX←µC ══╗ \""); printEscaped(cmd.c_str(),cmd.length()); Serial.println("\"");
 
@@ -1680,7 +2019,10 @@ static void readExtSerial() {
             if (extCmdBuf.length()>0) { handleExtCommand(extCmdBuf); extCmdBuf=""; }
         } else if (c!='\r') {
             extCmdBuf+=c;
-            if (extCmdBuf.length()>1000) extCmdBuf="";
+            if (extCmdBuf.length()>1000) {
+                extCmdBuf="";
+                alertRaise(ALERT_SRC_EXT, "µC: Zeile > 1000 Zeichen ohne Zeilenende");   // FIX 55
+            }
         }
     }
 }
@@ -1737,6 +2079,7 @@ static void waitMs(uint32_t ms) {
 //   2. sonst langer Power-Key-Puls, danach pruefen ob das Modem schweigt
 //   3. antwortet es noch: AT+CFUN=1,1 (Modem-Reset), notfalls AT+CFUN=0
 static void modemPowerOff() {
+    alertRaise(ALERT_SRC_SIM, "SIM-Modul wird abgeschaltet/neu gestartet");   // FIX 55
     modemActionMs = millis();
     bool wasAlive = sendAT("AT","OK",T_SHORT);
     bool off = false;
@@ -1745,7 +2088,24 @@ static void modemPowerOff() {
         ts(); Serial.println("[MODEM] SIM7028 abschalten (AT+CPOWD=1)...");
         off = sendAT("AT+CPOWD=1","NORMAL POWER DOWN",T_MEDIUM);
     }
-    if (!off) {
+    if (ioePresent) {
+        // FIX 56: DTU v1.1 – immer stromlos schalten (auch nach CPOWD, sonst
+        // bliebe das Modem im Power-Down haengen). Strom wieder ein erst in
+        // ensureModemOn() bzw. beim naechsten ATOM-Start (ioeInit).
+        ts(); Serial.println("[MODEM] SIM-Modul stromlos schalten (Expander IO9)...");
+        bool i2cOk = simPowerSet(false);
+        waitMs(1000);
+        while (simSerial.available()) simSerial.read();
+        bool silent = !sendAT("AT","OK",T_SHORT);
+        if (i2cOk && silent) {
+            logEvent("INFO", "Modem stromlos geschaltet (Expander, %s)",
+                     off ? "nach CPOWD" : (wasAlive ? "CPOWD nicht angenommen" : "Modem war stumm"));
+        } else {
+            logEvent("ERR", "Modem per Expander nicht abschaltbar (I2C %s) - Reset per AT+CFUN=1,1",
+                     i2cOk ? "ok" : "Fehler");
+            if (!sendAT("AT+CFUN=1,1","OK",T_CFUN)) sendAT("AT+CFUN=0","OK",T_CFUN);
+        }
+    } else if (!off) {
         ts(); Serial.print("[MODEM] Power-Key-Puls ");
         Serial.print(MODEM_PWRKEY_OFF_MS); Serial.println("ms (Modem aus)");
         pinMode(SIM_PWR_PIN, OUTPUT);
@@ -1781,7 +2141,11 @@ static void checkModemAlive() {
     static uint32_t lastPing = 0;
     uint32_t now = millis();
 
-    if (now - lastModemAliveMs < MODEM_SILENT_PING_MS) { modemPingFails = 0; return; }
+    if (now - lastModemAliveMs < MODEM_SILENT_PING_MS) {
+        if (modemPingFails > 0) alertClear(ALERT_SRC_SIM);   // FIX 55: Modem meldet sich wieder
+        modemPingFails = 0;
+        return;
+    }
     if (lastPing != 0 && now - lastPing < MODEM_PING_INTERVAL_MS) return;
     lastPing = now;
 
@@ -1808,6 +2172,7 @@ static void handleModemReboot() {
     if (!modemRebootDetected) return;
     modemRebootDetected = false;
     logEvent("WARN", "Modem hat sich selbst neu gestartet - wird neu eingerichtet");
+    alertRaise(ALERT_SRC_SIM, "SIM-Modul hat sich selbst neu gestartet");   // FIX 55
     modemActionMs = millis();
     waitMs(2000);
     sendAT("ATE0","OK",T_SHORT);
@@ -1853,13 +2218,34 @@ static void fullRestart(uint8_t kind, const char *reason) {
     }
     rtcEpochAfterSleep = timeValid ? (nowEpoch() + (uint32_t)offS) : 0;
 
+    // FIX 55: Neustart des SIM-Moduls -> G1 HIGH (auch waehrend des Deep Sleeps)
+    alertRaise(ALERT_SRC_SIM, hang ? "Stoerungs-Neustart ATOM + SIM-Modul"
+                                   : "Geplanter Neustart ATOM + SIM-Modul");
+
     // 1.+2. Modem abschalten (sauber oder per Power-Key)
     modemPowerOff();
 
-    // 3. Power-Key-Pin im Sleep fest auf LOW halten
-    pinMode(SIM_PWR_PIN, OUTPUT);
-    digitalWrite(SIM_PWR_PIN, LOW);
-    gpio_hold_en((gpio_num_t)SIM_PWR_PIN);
+    // FIX 55: vor dem ATOM-Neustart G1 auf LOW (HIGH-Mindestdauer einhalten)
+    if (alertPinHigh) {
+        uint32_t el = millis() - alertHighSinceMs;
+        if (el < ALERT_MIN_HIGH_MS) waitMs(ALERT_MIN_HIGH_MS - el);
+        alertWrite(false);
+        logEvent("INFO", "G1 LOW: ATOM-Neustart");
+    }
+    alertSources = 0;
+
+    // 3. Power-Key-Pin (nur v1.0) und G1 im Sleep fest auf LOW halten.
+    //    FIX 56: v1.1 – Modem bleibt ueber den Expander (IO9) waehrend des
+    //    Sleeps stromlos; der Expander behaelt den Zustand, ioeInit() beim
+    //    Start schaltet den Strom wieder ein.
+    if (!ioePresent) {
+        pinMode(SIM_PWR_PIN, OUTPUT);
+        digitalWrite(SIM_PWR_PIN, LOW);
+        gpio_hold_en((gpio_num_t)SIM_PWR_PIN);
+    }
+    pinMode(ALERT_PIN, OUTPUT);
+    alertWrite(false);
+    gpio_hold_en((gpio_num_t)ALERT_PIN);
     gpio_deep_sleep_hold_en();
 
     // 4. ATOM ausschalten (Deep Sleep), danach Kaltstart
@@ -1884,6 +2270,11 @@ static void runRecoveryStage(uint8_t level, const char *reason) {
     ts(); Serial.print("[RECOVERY] === Stufe "); Serial.print(level);
     Serial.print(" ("); Serial.print(reason); Serial.println(") ===");
     logEvent(level >= 3 ? "ERR" : "WARN", "Wiederherstellung Stufe %u (%s)", level, reason);
+    {   // FIX 55: jede Wiederherstellungsstufe -> G1 HIGH
+        char why[96];
+        snprintf(why, sizeof(why), "Wiederherstellung Stufe %u (%.60s)", level, reason);
+        alertRaise(ALERT_SRC_SIM, why);
+    }
     ledYellow();
 
     switch (level) {
@@ -2007,9 +2398,9 @@ static void checkRecovery() {
     if (regState == REG_REGISTERED) {
         noRegSinceMs = 0;
     } else if (noRegSinceMs == 0) {
-        noRegSinceMs = millis() | 1;
+        noRegSinceMs = nowNonZeroMs();
     } else if (millis() - noRegSinceMs > NOREG_ESCALATE_MS) {
-        noRegSinceMs = millis() | 1;
+        noRegSinceMs = nowNonZeroMs();
         uint8_t lvl = recoveryLevel + 1;
         if (lvl < 2) lvl = 2;
         scheduleRecovery(lvl, "30 Min kein Netz");
@@ -2046,6 +2437,11 @@ static void checkDiagnostics() {
                  (unsigned long)((millis() - lastExtCmdMs)/60000UL), lastExtCmdText,
                  (unsigned long)bytesSince,
                  bytesSince ? " (Daten kommen an, aber kein gueltiger Befehl)" : " (Leitung still)");
+    }
+    // FIX 55: µC zu lange ohne gueltigen Befehl -> G1 HIGH
+    if (millis() - lastExtCmdMs > EXT_UC_SILENT_ALERT_MS) {
+        if (!(alertSources & ALERT_SRC_EXT))
+            alertRaise(ALERT_SRC_EXT, "µC sendet keine Befehle mehr");
     }
 
     // stuendliches Lebenszeichen
@@ -2090,13 +2486,20 @@ static void printRecoveryStatus() {
                   (unsigned long)extCmdCount, (unsigned long)extRxBytes,
                   (unsigned long)((millis() - lastExtCmdMs)/1000UL), lastExtCmdText);
     Serial.printf("  Netzzeit                   : %s\n", timeValid ? "ok" : "noch keine");
+    Serial.printf("  G1 Stoerungssignal         : %s%s%s\n", alertPinHigh ? "HIGH" : "LOW",
+                  (alertSources & ALERT_SRC_SIM) ? " (SIM-Modul)" : "",
+                  (alertSources & ALERT_SRC_EXT) ? " (µC)" : "");
+    Serial.printf("  DTU-Hardware               : %s\n",
+                  ioePresent ? (simPowerOn ? "v1.1 (Expander), SIM-Strom EIN"
+                                           : "v1.1 (Expander), SIM-Strom AUS")
+                             : "v1.0 (Power-Key G7)");
     Serial.printf("  Geplanter Neustart in      : %lu Min\n",
                   millis() < CYCLE_RESTART_MS ? (unsigned long)((CYCLE_RESTART_MS - millis())/60000UL) : 0UL);
     Serial.println("─────────────────────────────────\n");
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
-// FIX 47/50: Geplanter Neustart (24h-Sicherheitsnetz oder Speicher knapp)
+// FIX 47/50/59: Geplanter Neustart (alle 2h oder Speicher knapp)
 // ══════════════════════════════════════════════════════════════════════════════
 static void checkCycleRestart() {
     static uint32_t lastHeapCheck = 0;
@@ -2104,7 +2507,7 @@ static void checkCycleRestart() {
         lastHeapCheck = millis();
         uint32_t freeH = ESP.getFreeHeap(), maxBlk = ESP.getMaxAllocHeap();
         if (freeH < HEAP_MIN_FREE || maxBlk < HEAP_MIN_BLOCK) {
-            heapLowSinceMs = millis() | 1;
+            heapLowSinceMs = nowNonZeroMs();
             logEvent("WARN", "Speicher knapp: frei=%lu B, groesster Block=%lu B -> Neustart geplant",
                      (unsigned long)freeH, (unsigned long)maxBlk);
         }
@@ -2115,7 +2518,7 @@ static void checkCycleRestart() {
     if (heapLowSinceMs != 0) {
         reason = "Speicher knapp"; dueSince = heapLowSinceMs;
     } else if (millis() >= CYCLE_RESTART_MS) {
-        reason = "24h Betriebszeit erreicht"; dueSince = CYCLE_RESTART_MS;
+        reason = "2h Betriebszeit erreicht"; dueSince = CYCLE_RESTART_MS;
     } else {
         return;
     }
@@ -2199,7 +2602,8 @@ static const char* resetReasonName(esp_reset_reason_t r) {
 }
 
 void setup() {
-    wdtInit();   // FIX 46: zuerst – deckt auch einen Haenger im Setup ab
+    alertInit();  // FIX 55: G1 sofort aktiv LOW (Standard, auch nach jedem Neustart)
+    wdtInit();    // FIX 46: zuerst – deckt auch einen Haenger im Setup ab
 
     gpio_hold_dis((gpio_num_t)SIM_PWR_PIN);   // FIX 47: Hold aus dem Sleep loesen
     gpio_deep_sleep_hold_dis();
@@ -2208,8 +2612,10 @@ void setup() {
     delay(500);
 
     simSerial.begin(SIM_BAUD, SERIAL_8N1, SIM_RX_PIN, SIM_TX_PIN);
+    const bool ioeOk = ioeInit();      // FIX 56: vor extSerial (teilt G38/G39)
     extSerial.setRxBufferSize(1024);   // FIX 48: Puffer fuer Flash-Schreibpausen
     extSerial.begin(EXT_BAUD,  SERIAL_8N1, EXT_RX_PIN, EXT_TX_PIN);
+    extSerialActive = true;
 
     led.begin(); led.setBrightness(80); ledBlue();
     extCmdBuf.reserve(512);
@@ -2220,8 +2626,9 @@ void setup() {
     Serial.println("║  SIM: RX=G6 TX=G5  |  EXT: TX=G38 RX=G39   ║");
     Serial.println("║  PDP-Kontext 0 | 1NCE No-Harm Backoff        ║");
     Serial.println("║  Kein Sleep | Stoerungserkennung, 4 Stufen   ║");
-    Serial.println("║  Sicherheits-Neustart ATOM+SIM alle 24h      ║");
+    Serial.println("║  Kompletter Neustart ATOM+SIM alle 2h        ║");
     Serial.println("║  Fehler-Log im Flash (LOG / LOGCLR)          ║");
+    Serial.println("║  G1 = HIGH bei Stoerung / SIM-Neustart       ║");
     Serial.println("║  USB: REG|DIAG|SCAN|STATUS|REC1-3|RESTART|   ║");
     Serial.println("║       CYCLE|LOG|LOGCLR|AT+...                ║");
     Serial.println("╚══════════════════════════════════════════════╝");
@@ -2252,6 +2659,7 @@ void setup() {
         logEvent(bad ? "ERR" : "BOOT", "Start %s, Reset-Grund: %s",
                  FW_VERSION, resetReasonName(rr));
     }
+    if (!ioeOk) logEvent("ERR", "DTU v1.1: IO-Expander nicht erreichbar - SIM-Modul nicht eingeschaltet");
     // FIX 49: Nach Watchdog/Crash lief das Modem einfach weiter -> jetzt auch
     // das Modem komplett neu starten (Modem aus, 60s Pause, Kaltstart).
     if (rr == ESP_RST_PANIC || rr == ESP_RST_INT_WDT ||
@@ -2263,11 +2671,14 @@ void setup() {
 
     lastModemAliveMs = millis();
     modemActionMs = millis();
-    ensureModemOn();
+    ensureModemOn();   // FIX 55: Modem tot -> setzt G1 dort sofort HIGH
     setApn();
     sendAT("AT+CEREG=1","OK",T_SHORT);
 
     startRegistrationIfNeeded();
+
+    // FIX 55: Start fertig - ab jetzt duerfen alle Stoerungen G1 setzen.
+    alertBootPhase = false;
 
     {
         uint32_t tf=millis(); int flushed=0;
@@ -2301,7 +2712,9 @@ void loop() {
                     printEscaped(urcBuf, urcIdx);
                     Serial.println();
                     // FIX 50: Modem-Selbstneustart erkennen (nicht nach eigener Aktion)
-                    if ((strncmp(urcBuf, "RDY", 3) == 0 || strstr(urcBuf, "+CPIN: READY")) &&
+                    // FIX 56: SIM7028 meldet den Start mit "*ATREADY: 1"
+                    if ((strncmp(urcBuf, "RDY", 3) == 0 || strstr(urcBuf, "+CPIN: READY") ||
+                         strncmp(urcBuf, "*ATREADY", 8) == 0) &&
                         millis() - modemActionMs > MODEM_REBOOT_GUARD_MS) {
                         modemRebootDetected = true;
                     }
@@ -2324,6 +2737,7 @@ void loop() {
     checkDiagnostics();     // FIX 54
     checkCycleRestart();    // FIX 47/50
     maybeSyncTime();        // FIX 48
+    alertUpdate();          // FIX 55: G1 zuruecksetzen, wenn Kommunikation wieder ok
 
     static uint32_t lastHeartbeat = 0;
     if (millis() - lastHeartbeat > 30000) {
